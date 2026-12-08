@@ -8,7 +8,7 @@ One file per search API. Each turns a query into that API's request and its repl
 - `you.py` — You.com search and page contents. The `core` setup also returns You.com's answer box.
 - `tavily.py` — Tavily search and page extract.
 - `nimble.py` — Nimble search and page extract.
-- `firecrawl.py` — Firecrawl search and page scrape.
+- `firecrawl.py` — Firecrawl search and page scrape. The `firecrawl_mcp` setup instead hands the agent Firecrawl's hosted MCP tools; each data call counts as a search, each scrape as a fetch.
 - `tako.py` — Tako search and page contents. Live lookup also asks for Tako's price cards.
 - `tinyfish.py` — TinyFish search and page fetch.
 - `keenable.py` — Keenable search (pro and realtime modes).

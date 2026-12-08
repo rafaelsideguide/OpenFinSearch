@@ -29,6 +29,7 @@ RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 # Connections kept open per vendor host: the most calls a run sends to one host at once (--single-concurrency,
 # 64 by default). requests keeps 10 by default and closes the rest after each call.
 POOL_SIZE = 64
+SNIPPET_MAX_CHARS = 4000   # per result snippet handed to the agent
 
 _SESSIONS: dict[str, requests.Session] = {}
 _SESSIONS_LOCK = threading.Lock()
@@ -111,7 +112,7 @@ def json_headers(**extra: str) -> dict[str, str]:
 
 
 def hit(url: Any, title: Any, snippet: Any, metadata: dict[str, Any] | None = None) -> dict[str, Any]:
-    return {"url": str(url or ""), "title": str(title or ""), "snippet": str(snippet or "")[:4000],
+    return {"url": str(url or ""), "title": str(title or ""), "snippet": str(snippet or "")[:SNIPPET_MAX_CHARS],
             "metadata": metadata or {}}
 
 
