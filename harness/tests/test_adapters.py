@@ -107,6 +107,7 @@ def test_firecrawl_mcp_setup_turns_tool_calls_into_vendor_calls(monkeypatch):
     monkeypatch.setattr(mcp, "_client", FakeMcpClient())
     assert [t["name"] for t in mcp.mcp_tools(allow_fetch=False)] == ["firecrawl_search", "alexandria_library_search"]
     assert [mcp.tool_kind(n) for n in FakeMcpClient.names] == ["search", "fetch", "free"]
+    assert mcp.mcp_instructions() == "Find a task's data source first."
     search = mcp.call_tool("firecrawl_search", {"query": "q", "objective": "o"})
     assert (search.status, search.hits, search.cost_usd, search.latency_ms) == ("ok", [], 0.005, 9)
     assert search.raw_request == {"tool": "firecrawl_search", "args": {"query": "q", "objective": "o"}}

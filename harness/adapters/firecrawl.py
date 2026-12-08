@@ -54,7 +54,7 @@ class Firecrawl(Adapter):
         return self._client
 
     def _mcp_instructions(self) -> str:
-        return self._connected().system_instructions()
+        return self._mcp().system_instructions()
 
     def _mcp_tools(self, allow_fetch: bool) -> list[dict[str, Any]]:
         return self._mcp().tool_specs(allow_fetch=allow_fetch)
