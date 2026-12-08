@@ -83,6 +83,9 @@ class FakeMcpClient:
         return [{"type": "function", "name": n, "parameters": {}, "strict": False}
                 for n in self.names if allow_fetch or not self.is_fetch(n)]
 
+    def system_instructions(self):
+        return "Find a task's data source first."
+
     def is_free(self, name):
         return name == "alexandria_library_search"
 

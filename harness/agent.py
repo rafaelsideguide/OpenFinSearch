@@ -268,6 +268,9 @@ def run_agent(
     mcp = hasattr(adapter, "mcp_tools")   # the vendor's own MCP tools replace web_search and web_fetch
     if mcp:
         tools = adapter.mcp_tools(allow_fetch=bool(max_fetches))
+        # The server's own instructions follow the harness prompt, as an MCP client adds them.
+        if adapter.mcp_instructions():
+            conversation.insert(1, {"role": "system", "content": adapter.mcp_instructions()})
     else:
         search_tool = OBJECTIVE_SEARCH_TOOL if adapter.objective_search else WEB_SEARCH_TOOL
         tools = [search_tool] + ([WEB_FETCH_TOOL] if max_fetches else [])

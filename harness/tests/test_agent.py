@@ -141,6 +141,9 @@ class FakeMcpVendor(Adapter):
     def mcp_tools(self, allow_fetch):
         return [{"type": "function", "name": n, "parameters": {}} for n in self.names if allow_fetch or n != "firecrawl_scrape"]
 
+    def mcp_instructions(self):
+        return "Find a task's data source first."
+
     def tool_kind(self, name):
         return {"firecrawl_scrape": "fetch", "alexandria_library_search": "free"}.get(name, "search")
 

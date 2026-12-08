@@ -19,6 +19,7 @@ class Firecrawl(Adapter):
         uses instead of web_search and web_fetch. The REST search below still serves warm-up and live lookup."""
         if mcp:
             self.mcp_tools, self.tool_kind, self.call_tool = self._mcp_tools, self._tool_kind, self._call_tool
+            self.mcp_instructions = self._mcp_instructions
             self._tools, self._client, self._lock = tuple(tools or DEFAULT_TOOLS), None, threading.Lock()
 
     def search_request(self, query, max_results):
@@ -51,6 +52,9 @@ class Firecrawl(Adapter):
                 client.connect()
                 self._client = client
         return self._client
+
+    def _mcp_instructions(self) -> str:
+        return self._connected().system_instructions()
 
     def _mcp_tools(self, allow_fetch: bool) -> list[dict[str, Any]]:
         return self._mcp().tool_specs(allow_fetch=allow_fetch)
