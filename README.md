@@ -23,9 +23,11 @@ For historical and multi-hop tasks, the agent receives only the question, date, 
 
 ## Tools evaluated
 
-12 search tools (17 setups) configured in [`tools/`](tools/README.md):
+12 search tools (18 setups) configured in [`tools/`](tools/README.md):
 
 `brave`, `exa`, `firecrawl`, `keenable`, `nimble`, `parallel`, `perplexity`, `serp`, `tako`, `tavily`, `tinyfish`, `you`
+
+`firecrawl` also has a `firecrawl_mcp` setup: the agent gets Firecrawl's hosted MCP tools (web search, page scrape, Alexandria library search and read) and picks which to call. Each data call is charged as one search and each scrape as one fetch; see [`tools/firecrawl.yaml`](tools/firecrawl.yaml).
 
 ## Dataset
 
@@ -40,7 +42,7 @@ See [`data/README.md`](data/README.md) for the exact `.jsonl` file names and fie
 
 - [`data/`](data/README.md): Dataset layout, Hugging Face location, and file schemas (no question files committed).
 - [`harness/`](harness/README.md): `finsearch` CLI (`vendors`, `run`, `rejudge`, `summary`, `live-collect`, `live-grade`, `live-filings`), agent loop, and search adapters.
-- [`tools/`](tools/README.md): One `<tool>.yaml` config per search tool (12 tools, 17 setups).
+- [`tools/`](tools/README.md): One `<tool>.yaml` config per search tool (12 tools, 18 setups).
 - [`judge/`](judge/README.md): Answer judge, prompt, and board summary calculations.
 - [`benchmark.yaml`](benchmark.yaml): Benchmark contract, scope, and refresh cadence.
 - [`AGENTS.md`](AGENTS.md): Entry guide for coding agents.

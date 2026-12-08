@@ -1,6 +1,7 @@
 """Request and response contracts of individual adapters, and the publication dates added to hits."""
 from harness import adapters, live_collect, search_api
 from harness.adapters.parallel import site_filters
+from harness.firecrawl_mcp import McpCall
 
 
 def _reply(status, payload):
@@ -72,3 +73,48 @@ def test_keenable_pro_and_realtime(monkeypatch):
     page = adapters.fetch("keenable_pro", "https://a.example/", objective="o", max_chars=100)
     assert page.page["text"] == "page" and sent[2].params == {"url": "https://a.example/", "max_chars": 100, "live": "false"}
     assert adapters.fetch("keenable_pro", "https://a.example/", objective="o", max_chars=100).status == "error"
+
+
+class FakeMcpClient:
+    """Stands in for harness.firecrawl_mcp.FirecrawlMcp: no network."""
+    names = ("firecrawl_search", "firecrawl_scrape", "alexandria_library_search")
+
+    def tool_specs(self, *, allow_fetch=True):
+        return [{"type": "function", "name": n, "parameters": {}, "strict": False}
+                for n in self.names if allow_fetch or not self.is_fetch(n)]
+
+    def is_free(self, name):
+        return name == "alexandria_library_search"
+
+    def is_fetch(self, name):
+        return name == "firecrawl_scrape"
+
+    def call(self, name, arguments):
+        if arguments.get("fail"):
+            return McpCall(name, arguments, "", True, 500, 3, error="boom")
+        if self.is_fetch(name):
+            return McpCall(name, arguments, "x" * 40_000, False, 200, 7)
+        return McpCall(name, arguments, '{"data": {"web": [{"url": "https://a.example/"}]}}', False, 200, 9)
+
+
+def test_firecrawl_mcp_setup_turns_tool_calls_into_vendor_calls(monkeypatch):
+    plain, mcp = adapters.get("firecrawl"), adapters.get("firecrawl_mcp")
+    assert not hasattr(plain, "mcp_tools") and (mcp.search_unit_cost_usd, mcp.fetch_unit_cost_usd) == (0.005, 0.0025)
+    assert adapters.required_env(["firecrawl_mcp"]) == ["FIRECRAWL_API_KEY"]
+    monkeypatch.setattr(mcp, "_client", FakeMcpClient())
+    assert [t["name"] for t in mcp.mcp_tools(allow_fetch=False)] == ["firecrawl_search", "alexandria_library_search"]
+    assert [mcp.tool_kind(n) for n in FakeMcpClient.names] == ["search", "fetch", "free"]
+    search = mcp.call_tool("firecrawl_search", {"query": "q", "objective": "o"})
+    assert (search.status, search.hits, search.cost_usd, search.latency_ms) == ("ok", [], 0.005, 9)
+    assert search.raw_request == {"tool": "firecrawl_search", "args": {"query": "q", "objective": "o"}}
+    assert search.attempts == [{"status_code": 200}] and search.raw_response.startswith('{"data"')
+    page = mcp.call_tool("firecrawl_scrape", {"url": "https://a.example/", "objective": "o"})
+    assert page.cost_usd == 0.0025 and page.page["truncated"] and len(page.page["text"]) == 30_000
+    assert page.page["final_url"] == "https://a.example/"
+    failed = mcp.call_tool("firecrawl_search", {"fail": True})
+    assert (failed.status, failed.cost_usd, failed.error) == ("error", 0.0, "boom")
+    # the REST search still works on the MCP setup: warm-up and live lookup use it
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "k")
+    sent = _scripted(monkeypatch, [_reply(200, {"data": {"web": [{"url": "https://b.example/", "title": "B", "description": "d"}]}})])
+    assert adapters.search("firecrawl_mcp", "q").hits[0]["url"] == "https://b.example/"
+    assert sent[0].url == "https://api.firecrawl.dev/v2/search"
