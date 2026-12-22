@@ -1,6 +1,10 @@
 """Request and response contracts of individual adapters, and the publication dates added to hits."""
+import json
+
 from harness import adapters, live_collect, search_api
+from harness.adapters.firecrawl import _mcp_credits
 from harness.adapters.parallel import site_filters
+from harness.firecrawl_mcp import MAX_TOOL_DESCRIPTION, FirecrawlMcp, McpCall
 
 
 def _reply(status, payload):
@@ -110,3 +114,95 @@ def test_firecrawl_without_enrichment_ignores_additional_results(monkeypatch):
     assert plain.search_request("q", 5).body == {"query": "q", "limit": 5}
     payload = {"data": {"web": [{"url": "https://a.example/"}], "additionalResults": [{"url": "https://b.example/"}]}}
     assert [h["url"] for h in plain.parse_hits(payload, 5)] == ["https://a.example/"]
+
+
+class FakeMcpClient:
+    """Stands in for harness.firecrawl_mcp.FirecrawlMcp: no network. A call replies with arguments["reply"] when given."""
+    names = ("firecrawl_search", "firecrawl_scrape", "alexandria_library_search", "alexandria_library_read")
+
+    def tool_specs(self, *, allow_fetch=True):
+        return [{"type": "function", "name": n, "parameters": {}, "strict": False}
+                for n in self.names if allow_fetch or not self.is_fetch(n)]
+
+    def system_instructions(self, *, allow_fetch=True):
+        return "Find a task's data source first." + ("" if allow_fetch else " No scrape.")
+
+    def is_free(self, name):
+        return name == "alexandria_library_search"
+
+    def is_fetch(self, name):
+        return name == "firecrawl_scrape"
+
+    def call(self, name, arguments):
+        if arguments.get("fail"):
+            return McpCall(name, arguments, "", True, 500, 3, error="boom")
+        if arguments.get("revoked"):
+            return McpCall(name, arguments, "API key is invalid or revoked", True, 200, 15, error="API key is invalid or revoked")
+        if arguments.get("http"):
+            return McpCall(name, arguments, "", True, arguments["http"], 2, error=f"MCP error (HTTP {arguments['http']}): no")
+        if "reply" in arguments:
+            return McpCall(name, arguments, arguments["reply"], False, 200, 9, raw={"content": []})
+        if self.is_fetch(name):
+            return McpCall(name, arguments, "x" * 40_000, False, 200, 7)
+        return McpCall(name, arguments, '{"data": {"web": [{"url": "https://a.example/"}]}}', False, 200, 9)
+
+
+def test_firecrawl_mcp_setup_turns_tool_calls_into_priced_vendor_calls(monkeypatch):
+    plain, mcp = adapters.get("firecrawl"), adapters.get("firecrawl_mcp")
+    assert not hasattr(plain, "mcp_tools") and mcp.provider == "Firecrawl MCP (Scout + Alexandria)"
+    assert mcp._tools == ("firecrawl_search", "firecrawl_scrape", "alexandria_library_search", "alexandria_library_read")
+    assert (mcp.usd_per_credit, mcp.search_unit_cost_usd, mcp.fetch_unit_cost_usd) == (0.00083, 0.00166, 0.00083)
+    assert adapters.required_env(["firecrawl_mcp"]) == ["FIRECRAWL_API_KEY"]
+    monkeypatch.setattr(mcp, "_client", FakeMcpClient())
+    assert [t["name"] for t in mcp.mcp_tools(allow_fetch=False)] == ["firecrawl_search", "alexandria_library_search", "alexandria_library_read"]
+    assert [t["name"] for t in mcp.mcp_tools(allow_fetch=True)] == list(FakeMcpClient.names)
+    assert [mcp.tool_kind(n) for n in FakeMcpClient.names] == ["search", "fetch", "free", "search"]
+    assert mcp.mcp_instructions(allow_fetch=False) == "Find a task's data source first. No scrape."
+    args = {"query": "q", "reply": json.dumps({"creditsUsed": 7, "data": {"web": [{"url": "https://a.example/"}]}})}
+    search = mcp.call_tool("firecrawl_search", args)
+    assert (search.status, search.hits, search.cost_usd, search.latency_ms) == ("ok", [], 0.00581, 9)   # 7 credits
+    assert search.raw_request == {"tool": "firecrawl_search", "args": args} and search.attempts == [{"status_code": 200}]
+    assert search.raw_response == args["reply"]
+    assert mcp.call_tool("firecrawl_search", {"query": "q"}).cost_usd == 0.00166   # no credit count: 2 credits
+    read = mcp.call_tool("alexandria_library_read", {"reply": json.dumps({"data": {"alexandria": [{"creditsCost": 5}, {"credits": 3}]}})})
+    assert read.cost_usd == round(8 * 0.00083, 6)
+    assert mcp.call_tool("alexandria_library_read", {"reply": "no credits here"}).cost_usd == 0.0
+    assert mcp.call_tool("alexandria_library_search", {"command": "ls", "reply": '{"credits": 4}'}).cost_usd == 0.0   # free, never charged
+    page = mcp.call_tool("firecrawl_scrape", {"url": "https://a.example/", "objective": "o"})
+    assert page.cost_usd == 0.00083 and page.page["truncated"] and len(page.page["text"]) == 30_000
+    assert page.page["final_url"] == "https://a.example/"
+    failed = mcp.call_tool("firecrawl_search", {"fail": True})
+    assert (failed.status, failed.cost_usd, failed.error) == ("error", 0.0, "boom")
+    for args in ({"revoked": True}, {"http": 401}, {"http": 402}):   # key refused or out of credit, on HTTP 200 too
+        refused = mcp.call_tool("firecrawl_search", args)
+        assert (refused.status, refused.cost_usd) == ("unavailable", 0.0) and refused.error
+        assert live_collect.error_class(refused.status, refused.error) == "account"
+    # the REST search still works on the MCP setup: warm-up and live lookup use it
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "k")
+    sent = _scripted(monkeypatch, [_reply(200, {"data": {"web": [{"url": "https://b.example/", "title": "B", "description": "d"}]}})])
+    assert adapters.search("firecrawl_mcp", "q").hits[0]["url"] == "https://b.example/"
+    assert sent[0].url == "https://api.firecrawl.dev/v2/search"
+
+
+def test_mcp_credits_read_every_reply_shape():
+    assert _mcp_credits(json.dumps({"creditsUsed": 7, "data": {}}), "firecrawl_search") == 7.0
+    assert _mcp_credits(json.dumps({"data": {"creditsCost": 2}}), "firecrawl_search") == 2.0
+    assert _mcp_credits(json.dumps({"data": {"alexandria": [{"creditsCost": 5}, {"credits": 3}, "x"]}}), "alexandria_library_read") == 8.0
+    assert _mcp_credits(json.dumps({"providers": [{"credits": 3}, {"credits": 4}]}), "alexandria_library_read") == 7.0
+    assert _mcp_credits("summary text", "alexandria_library_read", raw={"structuredContent": {"credits_used": 6}}) == 6.0
+    assert [_mcp_credits("x", n) for n in ("firecrawl_search", "firecrawl_scrape", "alexandria_library_read")] == [2.0, 1.0, 0.0]
+
+
+def test_long_tool_descriptions_keep_the_1024_cap_and_their_tail_lands_in_the_instructions():
+    tail = "Authenticated search combines web results and Alexandria provider matches."
+    mcp = FirecrawlMcp(api_key="k", tools=("firecrawl_search", "firecrawl_scrape"))
+    mcp.instructions = "Base server instructions."
+    mcp._specs = [{"name": "firecrawl_search", "description": "Web search guidance. " * 60 + tail, "inputSchema": {"type": "object", "properties": {}}},
+                  {"name": "firecrawl_scrape", "description": "Scrape " * 250 + "FETCH_TAIL", "inputSchema": {"type": "object", "properties": {}}}]
+    specs = mcp.tool_specs(allow_fetch=False)
+    assert [s["name"] for s in specs] == ["firecrawl_search"] and len(specs[0]["description"]) <= MAX_TOOL_DESCRIPTION
+    assert tail not in specs[0]["description"]
+    instructions = mcp.system_instructions(allow_fetch=False)
+    assert instructions.startswith("Base server instructions.") and "firecrawl_search (continued):" in instructions
+    assert tail in instructions and "FETCH_TAIL" not in instructions
+    assert "FETCH_TAIL" in mcp.system_instructions(allow_fetch=True)

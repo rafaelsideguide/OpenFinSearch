@@ -166,3 +166,86 @@ def test_openai_web_search_baseline():
     row = r.to_dict()
     assert row["vendor_cost_usd"] == round(4 * NATIVE_USD_PER_SEARCH, 6)
     assert over_search_budget(row)            # 3 web searches on a budget of 2; the calculator call doesn't count
+
+
+class FakeMcpVendor(Adapter):
+    """A vendor whose own MCP tools replace web_search and web_fetch, priced from the credits each reply reports."""
+    key, provider, env_keys = "fake_mcp", "Fake MCP", ()
+    names = ("firecrawl_search", "firecrawl_scrape", "alexandria_library_search")
+
+    def mcp_tools(self, allow_fetch):
+        return [{"type": "function", "name": n, "parameters": {}} for n in self.names if allow_fetch or n != "firecrawl_scrape"]
+
+    def mcp_instructions(self, allow_fetch):
+        return "Find a task's data source first." + ("" if allow_fetch else " No scrape.")
+
+    def tool_kind(self, name):
+        return {"firecrawl_scrape": "fetch", "alexandria_library_search": "free"}.get(name, "search")
+
+    def call_tool(self, name, args):
+        if args.get("revoked"):
+            return VendorCall("unavailable", 2, {"tool": name, "args": args}, "", "MCP error (HTTP 401): API key is invalid",
+                              [{"status_code": 401}], 0.0, hits=[])
+        if name == "firecrawl_scrape":
+            return VendorCall("ok", 7, {"tool": name, "args": args}, "page", None, [{"status_code": 200}], 0.00083,
+                              page={"final_url": args["url"], "title": "", "text": "page", "truncated": False})
+        return VendorCall("ok", 9, {"tool": name, "args": args}, "see https://seen.example/b for it", None,
+                          [{"status_code": 200}], 0.00581 if name == "firecrawl_search" else 0.0, hits=[])
+
+
+adapters.register(FakeMcpVendor())
+
+
+def test_mcp_vendor_tools_budgets_and_records():
+    model = ScriptedModel([
+        [call("alexandria_library_search", {"command": "ls", "objective": "o"}, "c1"),
+         call("alexandria_library_search", {"command": "ls /library", "objective": "o"}, "c2"),
+         call("firecrawl_search", {"query": "q", "objective": "o"}, "c3")],
+        [call("firecrawl_scrape", {"url": "https://unseen.example", "objective": "o"}, "c4"),
+         call("firecrawl_scrape", {"url": "https://seen.example/b", "objective": "o"}, "c5"),
+         call("firecrawl_search", {"query": "q2", "objective": "o"}, "c6"),
+         call("web_search", {"query": "x"}, "c7")],
+        "Answer: 1\nSources: https://seen.example/b",
+    ])
+    r = run_agent("q", "What?", client=model, vendor="fake_mcp", config="c", max_searches=1, max_fetches=1,
+                  model="m", effort="high")
+    assert [t["name"] for t in model.seen[0]["tools"]] == list(FakeMcpVendor.names)
+    assert model.seen[2]["tools"] == []                       # search and fetch budgets spent
+    system = [m["content"] for m in model.seen[0]["input"] if m.get("role") == "system"]
+    assert "up to 1 web_search call(s)" in system[0] and system[1] == "Find a task's data source first."
+    assert system[2] == ("Data calls (firecrawl_search) each count as one web_search call. Page reads (firecrawl_scrape) each "
+                         "count as one web_fetch call. Catalogue lookups (alexandria_library_search) are free, do not consume "
+                         "the search budget, and can run in the same turn alongside paid calls.")
+    outputs = {i["call_id"]: json.loads(i["output"]) for i in model.seen[2]["input"] if i.get("type") == "function_call_output"}
+    assert outputs["c1"] == {"tool": "alexandria_library_search", "result": "see https://seen.example/b for it"}
+    assert "capped at 1" in outputs["c2"]["error"]            # free tool capped at the search budget
+    assert outputs["c3"]["tool"] == "firecrawl_search" and outputs["c5"]["result"] == "page"
+    assert outputs["c4"]["error"].startswith("you can only fetch") and outputs["c6"]["error"].startswith("search budget")
+    assert outputs["c7"] == {"error": "unknown tool web_search"}
+    assert len(r.searches) == 1 and r.searches[0].query == json.dumps({"query": "q", "objective": "o"})
+    assert r.searches[0].hits == [] and r.searches[0].raw_request["tool"] == "firecrawl_search"
+    assert len(r.fetches) == 1 and r.fetches[0].url == "https://seen.example/b" and r.fetches[0].objective == "o"
+    assert r.to_dict()["vendor_cost_usd"] == 0.00664 and not r.to_dict()["vendor_error"]
+    assert any("capped" in n for n in r.notes) and any("unseen" in n for n in r.notes)
+    search_only = ScriptedModel(["Answer: 1"])
+    run_agent("q", "What?", client=search_only, vendor="fake_mcp", config="c", max_searches=1, max_fetches=0,
+              model="m", effort="high")
+    assert [t["name"] for t in search_only.seen[0]["tools"]] == ["firecrawl_search", "alexandria_library_search"]
+    system = [m["content"] for m in search_only.seen[0]["input"] if m.get("role") == "system"]
+    assert system[1].endswith("No scrape.") and "web_fetch" not in system[2] and "(no page fetching)" in system[0]
+
+
+def test_mcp_refused_key_ends_the_tool_calls():
+    model = ScriptedModel([
+        [call("firecrawl_search", {"query": "q", "revoked": True}, "c1"),
+         call("alexandria_library_search", {"command": "ls"}, "c2")],
+        "Answer: unknown",
+    ])
+    r = run_agent("q", "What?", client=model, vendor="fake_mcp", config="c", max_searches=2, max_fetches=0,
+                  model="m", effort="high")
+    outputs = {i["call_id"]: json.loads(i["output"]) for i in model.seen[1]["input"] if i.get("type") == "function_call_output"}
+    assert [(o["tool"], o["error"]) for o in outputs.values()] == [
+        (n, "MCP error (HTTP 401): API key is invalid") for n in ("firecrawl_search", "alexandria_library_search")]
+    assert model.seen[1]["tools"] == []                       # no more tools this question
+    assert [s.status for s in r.searches] == ["unavailable"] and r.to_dict()["vendor_error"]
+    assert r.to_dict()["vendor_cost_usd"] == 0.0 and r.answer == "Answer: unknown"

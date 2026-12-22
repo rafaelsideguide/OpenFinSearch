@@ -8,3 +8,20 @@ setups:
       # Standard plan: $83 a month for 100,000 credits, so $0.00083 per credit (Firecrawl, 15 Dec 2026).
       list_usd: 0.00166    # 2 credits per search with enrichment
       fetch_usd: 0.00083   # 1 credit per scrape
+  firecrawl_mcp:
+    name: Firecrawl MCP (Scout + Alexandria)
+    options:
+      mcp: true   # POST https://mcp.firecrawl.dev/v2/mcp
+      tools: [firecrawl_search, firecrawl_scrape, alexandria_library_search, alexandria_library_read]
+      usd_per_credit: 0.00083   # Standard plan, as above: each call is priced from the credits its reply reports
+    pricing:       # the REST search (warm-up, live lookup); an MCP reply that reports no credits is priced the same
+      list_usd: 0.00166
+      fetch_usd: 0.00083
+    note: >
+      The agent gets Firecrawl's hosted MCP tools (web search, page scrape, Alexandria library search and read)
+      and chooses which to call. Alexandria returns typed, sourced provider records instead of raw page text.
+      Each data call (firecrawl_search, alexandria_library_read) counts as one search and each firecrawl_scrape
+      as one fetch, so the scrape tool is only offered in search_fetch mode; alexandria_library_search (catalogue
+      browsing, no data) is free and uncharged, capped at the search budget per question, and may run in the same
+      turn as a paid call. Each call costs the exact credits its reply reports times usd_per_credit; a reply
+      without a credit count is priced at 2 credits for a search, 1 for a scrape and 0 otherwise.

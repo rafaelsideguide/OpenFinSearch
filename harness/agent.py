@@ -4,6 +4,11 @@ budget runs out.
 Only searches and fetches are budgeted; turns are capped only as a safety net. A fetch is allowed only for a URL
 that appeared in an earlier search result, so the model can't skip search by recalling URLs. Reasoning items
 are carried between turns (store=False plus encrypted reasoning), so the model keeps its plan.
+
+A vendor that exposes mcp_tools(allow_fetch), mcp_instructions(allow_fetch), tool_kind(name) and call_tool(name, args)
+(the Firecrawl MCP setup) hands the model its own tools instead: a "search" tool call is charged as a web_search, a
+"fetch" call as a web_fetch under the same seen-URL rule, and a "free" call is uncharged but capped at the search
+budget. A call whose status is "unavailable" (the key refused, the account out of credit) ends the tool calls.
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ from typing import Any
 
 from . import adapters
 from .config import FETCH_MAX_CHARS, MAX_RESULTS, SAFETY_MAX_TURNS
+from .firecrawl_mcp import urls_in
 from .search_api import VendorCall
 
 SYSTEM_PROMPT = (Path(__file__).parent / "agent_prompt.txt").read_text().rstrip("\n")
@@ -84,6 +90,11 @@ OBJECTIVE_SEARCH_TOOL = {
     },
     "strict": True,
 }
+
+SEARCH_EXHAUSTED = "search budget exhausted; no more tool calls are possible. Write your final answer now, in the Answer / Sources format, with what you have"
+FETCH_EXHAUSTED = "fetch budget exhausted; no more tool calls are possible. Write your final answer now, in the Answer / Sources format, with what you have"
+UNSEEN_URL = "you can only fetch URLs that appeared in earlier search results"
+MCP_RESULT_CHARS = 32_000   # a search-like MCP reply handed to the model
 
 WEB_FETCH_TOOL = {
     "type": "function",
@@ -256,6 +267,22 @@ def over_search_budget(row: dict[str, Any]) -> bool:
     return row.get("vendor") == OPENAI_WEB_SEARCH and web_searches(row) > (row.get("max_searches") or 0)
 
 
+def _mcp_system(adapter: Any, tools: list[dict[str, Any]], allow_fetch: bool) -> list[dict[str, Any]]:
+    """System messages after the harness prompt for an MCP vendor: the server's own instructions, as an MCP client
+    adds them, then how its tools map onto the prompt's web_search and web_fetch budget."""
+    by_kind: dict[str, list[str]] = {}
+    for t in tools:
+        by_kind.setdefault(adapter.tool_kind(t["name"]), []).append(t["name"])
+    note = [f"Data calls ({', '.join(by_kind.get('search', []))}) each count as one web_search call"]
+    if "fetch" in by_kind:
+        note.append(f"Page reads ({', '.join(by_kind['fetch'])}) each count as one web_fetch call")
+    if "free" in by_kind:
+        note.append(f"Catalogue lookups ({', '.join(by_kind['free'])}) are free, do not consume the search budget, "
+                    "and can run in the same turn alongside paid calls")
+    instructions = adapter.mcp_instructions(allow_fetch=allow_fetch)
+    return [{"role": "system", "content": c} for c in (instructions, ". ".join(note) + ".") if c]
+
+
 def _create_with_backoff(client: Any, max_wait_s: float = 600, wait: list[float] | None = None, **kwargs: Any) -> Any:
     """responses.create, retrying 429s and transient server errors with exponential backoff (up to ~10 min)."""
     delay, waited = 5.0, 0.0
@@ -299,11 +326,18 @@ def run_agent(
     ]
     if vendor == OPENAI_WEB_SEARCH:
         return _run_native(run, client, conversation, effort)
-    if vendor == NO_SEARCH:
+    adapter = None if vendor == NO_SEARCH else adapters.get(vendor)
+    mcp = hasattr(adapter, "mcp_tools")   # the vendor's own MCP tools replace web_search and web_fetch
+    if adapter is None:
         tools = []
+    elif mcp:
+        tools = adapter.mcp_tools(allow_fetch=bool(max_fetches))
+        conversation[1:1] = _mcp_system(adapter, tools, allow_fetch=bool(max_fetches))
     else:
-        search_tool = OBJECTIVE_SEARCH_TOOL if adapters.get(vendor).objective_search else WEB_SEARCH_TOOL
+        search_tool = OBJECTIVE_SEARCH_TOOL if adapter.objective_search else WEB_SEARCH_TOOL
         tools = [search_tool] + ([WEB_FETCH_TOOL] if max_fetches else [])
+    mcp_names = {t["name"] for t in tools} if mcp else set()
+    free_calls, down = 0, None
     seen_urls: set[str] = set()
     started = time.perf_counter()
 
@@ -357,9 +391,56 @@ def run_agent(
             conversation.append(_as_input(item))
         for call in calls:
             name, args = _get(call, "name"), _args(call)
-            if name == "web_search":
+            if name in mcp_names:
+                if down:
+                    conversation.append(_tool_output(call, {"tool": name, "error": down}))
+                    continue
+                kind = adapter.tool_kind(name)
+                url = str(args.get("url") or "").strip()
+                if kind == "free" and free_calls >= max_searches:
+                    run.notes.append(f"{name} capped at {max_searches} calls")
+                    conversation.append(_tool_output(call, {"tool": name, "error": f"{name} is capped at {max_searches} calls per question; call a data tool or write your final answer now"}))
+                    continue
+                if kind == "search" and len(run.searches) >= max_searches:
+                    conversation.append(_tool_output(call, {"tool": name, "error": SEARCH_EXHAUSTED}))
+                    continue
+                if kind == "fetch" and len(run.fetches) >= max_fetches:
+                    conversation.append(_tool_output(call, {"tool": name, "error": FETCH_EXHAUSTED}))
+                    continue
+                if kind == "fetch" and url not in seen_urls:
+                    run.notes.append(f"rejected fetch of unseen URL: {url}")
+                    conversation.append(_tool_output(call, {"tool": name, "error": UNSEEN_URL}))
+                    continue
+                vc = adapter.call_tool(name, args)
+                if vc.status == "unavailable":   # key refused or out of credit: no more tools; a failed search flags the row
+                    down, tools, kind = vc.error, [], "search"
+                text = str(vc.raw_response or "")
+                latency, total, n_attempts, _setup = _timing(vc)
+                turn_tool_ms = max(turn_tool_ms, latency)
+                seen_urls.update(urls_in(text))
+                if kind == "fetch":
+                    page = vc.page or {}
+                    run.fetches.append(FetchRecord(
+                        len(run.fetches) + 1, url, str(args.get("objective") or ""), vc.status, latency, vc.cost_usd,
+                        page.get("final_url", ""), page.get("title", ""), page.get("text", ""),
+                        bool(page.get("truncated")), vc.error, None, total_ms=total, attempts=n_attempts,
+                    ))
+                    text = page.get("text", "")
+                else:
+                    if kind == "search":
+                        run.searches.append(SearchRecord(
+                            len(run.searches) + 1, json.dumps(args), vc.status, latency, vc.cost_usd, [], vc.error,
+                            text, total_ms=total, attempts=n_attempts, raw_request=vc.raw_request,
+                        ))
+                    else:
+                        free_calls += 1
+                        run.notes.append(f"{name} ({vc.status}, {latency} ms): {json.dumps(args)[:200]}")
+                    text = text[:MCP_RESULT_CHARS]
+                payload = {"tool": name, "result": text} if vc.status == "ok" else {"tool": name, "error": vc.error or vc.status}
+                conversation.append(_tool_output(call, payload))
+            elif name == "web_search" and not mcp:
                 if len(run.searches) >= max_searches:
-                    conversation.append(_tool_output(call, {"error": "search budget exhausted; no more tool calls are possible. Write your final answer now, in the Answer / Sources format, with what you have"}))
+                    conversation.append(_tool_output(call, {"error": SEARCH_EXHAUSTED}))
                     continue
                 query = str(args.get("search_query") or args.get("query") or "").strip()
                 objective = str(args.get("objective") or "").strip()
@@ -378,15 +459,15 @@ def run_agent(
                 if vc.status != "ok":
                     payload = {"error": vc.error or vc.status, "results": []}
                 conversation.append(_tool_output(call, payload))
-            elif name == "web_fetch":
+            elif name == "web_fetch" and not mcp:
                 url = str(args.get("url") or "").strip()
                 objective = str(args.get("objective") or "")
                 if len(run.fetches) >= max_fetches:
-                    conversation.append(_tool_output(call, {"error": "fetch budget exhausted; no more tool calls are possible. Write your final answer now, in the Answer / Sources format, with what you have"}))
+                    conversation.append(_tool_output(call, {"error": FETCH_EXHAUSTED}))
                     continue
                 if url not in seen_urls:
                     run.notes.append(f"rejected fetch of unseen URL: {url}")
-                    conversation.append(_tool_output(call, {"error": "you can only fetch URLs that appeared in earlier search results"}))
+                    conversation.append(_tool_output(call, {"error": UNSEEN_URL}))
                     continue
                 try:
                     vc = adapters.fetch(vendor, url, objective=objective, max_chars=FETCH_MAX_CHARS)
